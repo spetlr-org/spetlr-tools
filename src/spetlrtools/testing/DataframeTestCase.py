@@ -21,6 +21,8 @@ class DataframeTestCase(unittest.TestCase):
             df:
             columns: the column names in the expected data. In case of None, all df column are used.
             expected_data: expected data, for the selected columns.
+                    Struct values may be tuples in schema order or dictionaries
+                    containing exactly the struct's field names.
                     This necessary argument has a default value because columns can be set to default.
 
         Returns:
@@ -31,63 +33,43 @@ class DataframeTestCase(unittest.TestCase):
         """
         if expected_data is None:
             raise ValueError("No match assert value provided")
-        if columns is None:
-            columns = df.schema.fieldNames()
-
+        columns = df.schema.fieldNames() if columns is None else list(columns)
         schema_fields = {f.name: f for f in df.schema.fields}
-
-        assert_df = [list(row) for row in df.select(*columns).collect()]
-
         try:
-            # we need to handle array types
-            # this code should grow to handle more general types of data-frames in the future
-            for i, col in enumerate(columns):
-                if isinstance(schema_fields[col].dataType, ArrayType):
-                    for row in assert_df:
-                        if row[i] is None:
-                            continue
-                        elif isinstance(
-                            schema_fields[col].dataType.elementType, StructType
-                        ):
-                            row[i] = [
-                                tuple(
-                                    (
-                                        field.astimezone(datetime.timezone.utc)
-                                        if isinstance(field, datetime.datetime)
-                                        else field
-                                    )
-                                    for field in sub_row
-                                )
-                                for sub_row in row[i]
-                            ]
-
-                # move every datetime item to UTC time zone. This allows for exact comparison
-                for row in assert_df:
-                    if isinstance(row[i], datetime.datetime):
-                        row[i] = row[i].astimezone(datetime.timezone.utc)
-
-            assert_df = [tuple(row) for row in assert_df]
-
-            if not assert_order:
-                assert_df = sorted(assert_df, key=TupleComparer)
-
+            schema = StructType([schema_fields[col] for col in columns])
         except KeyError as e:
             raise KeyError(
                 f'Could not find "{e.args[0]}" column in dataframe schema: {list(schema_fields)}'
             )
 
-        # move every datetime item to UTC time zone. This allows for exact comparison
-        expected_data = [list(row) for row in expected_data]
-        for row in expected_data:
-            for i, item in enumerate(row):
-                if isinstance(row[i], datetime.datetime):
-                    row[i] = row[i].astimezone(datetime.timezone.utc)
-        expected_data = [tuple(row) for row in expected_data]
+        def normalize_rows(rows):
+            values = [self._normalize_value(tuple(row), schema) for row in rows]
+            return values if assert_order else sorted(values, key=TupleComparer)
 
-        if not assert_order:
-            expected_data = sorted(expected_data, key=TupleComparer)
+        actual = normalize_rows(df.select(*columns).collect())
+        self.assertEqual(normalize_rows(expected_data), actual)
 
-        self.assertEqual(expected_data, assert_df)
+    def _normalize_value(self, value, data_type):
+        if value is None:
+            return None
+        if isinstance(value, datetime.datetime):
+            return value.astimezone(datetime.timezone.utc)
+        if isinstance(data_type, ArrayType) and isinstance(value, list):
+            return [
+                self._normalize_value(item, data_type.elementType) for item in value
+            ]
+        if isinstance(data_type, StructType):
+            # Compare Spark Rows, positional tuples and dictionaries in schema order.
+            if isinstance(value, dict):
+                self.assertCountEqual(value.keys(), data_type.fieldNames())
+                value = tuple(value[field.name] for field in data_type)
+            self.assertIsInstance(value, tuple)
+            self.assertEqual(len(value), len(data_type))
+            return tuple(
+                self._normalize_value(item, field.dataType)
+                for item, field in zip(value, data_type)
+            )
+        return value
 
     def assertEqualSchema(
         self, schema1: StructType, schema2: StructType, compare_nullability=False

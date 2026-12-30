@@ -38,6 +38,13 @@ class TupleComparer(object):
                     if isinstance(lhs, tuple) and isinstance(rhs, tuple):
                         return TupleComparer(lhs) <= TupleComparer(rhs)
 
+                    # Arrays may have different lengths and contain null structs.
+                    if isinstance(lhs, list) and isinstance(rhs, list):
+                        for left, right in zip(lhs, rhs):
+                            if left != right:
+                                return TupleComparer((left,)) <= TupleComparer((right,))
+                        return len(lhs) < len(rhs)
+
                     # neither is None nor tuple and unequal
                     return lhs < rhs
 
